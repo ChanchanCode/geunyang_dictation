@@ -20,7 +20,7 @@ for _n in ("whisperlivekit",):
 ROOT = pathlib.Path(__file__).resolve().parent
 TR = ROOT / "transcripts"
 CONFIG = ROOT / "config.json"
-VERSION = "1.4.0"          # release.sh 가 여기를 올린다
+VERSION = "1.4.1"          # release.sh 가 여기를 올린다
 UPDATE_REPO = "ChanchanCode/geunyang_dictation"
 MODEL = "mlx-community/whisper-large-v3-turbo"
 SR = 16000
@@ -31,8 +31,15 @@ FFPROBE = shutil.which("ffprobe") or str(pathlib.Path(FFMPEG).with_name("ffprobe
 AUTOSAVE_SEC = 20        # 녹음 중 lines.json 스냅샷 주기 — 크래시가 나도 이만큼만 잃는다
 MEDIA_EXT = {".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg", ".opus", ".webm", ".mp4",
              ".mov", ".mkv", ".m4v", ".caf", ".aiff", ".aif", ".wma"}
-AGY_MODEL = "gemini-3.8-flash-low"          # 실시간 번역 — 짧은 배치, 속도·쿼터 우선
-AGY_MODEL_HEAVY = "gemini-3.8-flash-medium" # 다듬기·요약·자료 변환 — 긴 문맥, 정확도 우선
+# Gemini 모델은 이름을 박아 두지 않고 `agy models` 목록에서 고른다(agy_model). 옛 이름은 바뀌는 날
+# 바로 막히기 때문(3.7 flash → 3.8 flash → 4 hydrogen). 용도 → 노력 단계:
+AGY_TIERS = {"live": "low",       # 실시간 번역·자료 정리 — 짧은 배치, 속도·쿼터 우선
+             "heavy": "medium"}   # 다듬기·요약·자료 변환 — 긴 문맥, 정확도 우선
+AGY_LIGHT = ("hydrogen", "flash", "lite")   # 가벼운(빠르고 쿼터 넉넉한) 계열, 앞쪽 우선
+AGY_HEAVY_FAMILIES = ("pro", "ultra", "neon", "carbon", "argon", "orchestrator")  # 가벼운 계열이 없을 때도 피한다
+AGY_FALLBACK = "gemini-4-hydrogen-{}"       # 목록을 한 번도 못 받았을 때(첫 실행 오프라인)
+AGY_MODELS_TTL = 6 * 3600   # 모델 목록 캐시(초). 모델 오류가 나면 기다리지 않고 새로 받는다
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 AGY_TURNS_MAX = 12
 AGY_RETRY_WAIT = (10, 30, 60)  # 다듬기·요약: 인터넷은 되는데 답이 없을 때 다시 시도 간격(초)
 NET_WAIT_MAX = 1800     # 인터넷이 끊기면 이만큼(초) 기다렸다 이어서 한다. 넘으면 멈추고 '다시 시도'
@@ -206,9 +213,19 @@ def acct_home(alias):
     return ACCT_STORE / alias
 
 
+def _same_boot(a, b):
+    """kern.boottime 두 값이 같은 부팅인가. 이 값은 재부팅 없이도 시계 보정 때마다 바뀐다
+    (실측: 같은 부팅에서 usec 이 바뀌고 계정끼리 12초 차) → 글자 비교로는 키체인을 지워
+    로그아웃된다. 초 단위로 10분 안이면 같은 부팅으로 본다."""
+    x, y = (re.search(r"\{ sec = (\d+)", v or "") for v in (a, b))
+    return bool(x and y) and abs(int(x.group(1)) - int(y.group(1))) < 600
+
+
 def _ensure_keychain(h):
     """계정 키체인: unlock 불가(login.keychain-db 이름 특별취급) → 부팅마다 신선 재생성.
-    갓 만든 키체인은 그 부팅 세션 동안 저장 가능. 내용물은 agy 캐시일 뿐(토큰 정본은 파일)."""
+    갓 만든 키체인은 그 부팅 세션 동안 저장 가능. 토큰은 이 키체인에만 있다(2026-10-26 agy 가
+    파일→키체인으로 옮기고 파일은 .bak) → 같은 부팅에서는 절대 지우지 않고, 재생성 뒤에는
+    _sync_token 이 사본으로 토큰을 되채운다(없으면 재부팅 = 로그아웃)."""
     kc = h / "Library/Keychains/login.keychain-db"
     stamp = h / ".keychain-boot"
     try:
@@ -217,10 +234,50 @@ def _ensure_keychain(h):
     except Exception:
         return
     try:
-        if kc.exists() and stamp.read_text() == boot:
+        if kc.exists() and _same_boot(stamp.read_text(), boot):
+            _sync_token(h, kc)
             return
     except Exception:
         pass
+    _new_keychain(h, kc, stamp, boot)
+    if kc.exists():
+        _sync_token(h, kc)
+
+
+KC_ITEM = ["-s", "gemini", "-a", "antigravity"]   # agy(go-keyring)가 토큰을 넣는 항목 (실측)
+
+
+def _sync_token(h, kc):
+    """키체인 토큰 ↔ 계정 홈의 사본(.keychain-token). 키체인에 토큰이 있으면 사본을 갱신하고,
+    비어 있으면(재부팅 재생성 또는 gemini-acct 가 먼저 재생성) 사본으로 되채운다.
+    사본이 없으면 agy 가 남긴 .bak 을 토큰 파일로 되돌린다 — agy 가 읽고 키체인으로 다시 옮긴다(실측)."""
+    snap = h / ".keychain-token"
+    try:
+        r = subprocess.run(["security", "find-generic-password", *KC_ITEM, "-w", str(kc)],
+                           capture_output=True, text=True, timeout=10)
+        cur = r.stdout.strip() if r.returncode == 0 else ""
+        if cur:
+            if not snap.exists() or snap.read_text() != cur:
+                tmp = snap.with_name(snap.name + ".tmp")
+                tmp.touch(mode=0o600)
+                tmp.write_text(cur)
+                os.replace(tmp, snap)
+            return
+        saved = snap.read_text().strip() if snap.exists() else ""
+        if saved:   # 토큰을 명령줄 인자로 넘기지 않게 대화형 모드로 (go-keyring 과 같은 방식)
+            subprocess.run(["security", "-i"], input=(
+                f'add-generic-password -U {" ".join(KC_ITEM)} -w {saved} "{kc}"\n'),
+                capture_output=True, text=True, timeout=10)
+            return
+        tok = h / ".gemini/antigravity-cli/antigravity-oauth-token"
+        bak = tok.with_name(tok.name + ".bak")
+        if not tok.exists() and bak.exists():
+            shutil.copy2(bak, tok)
+    except Exception:
+        pass
+
+
+def _new_keychain(h, kc, stamp, boot):
     try:
         kc.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["security", "delete-keychain", str(kc)], capture_output=True, timeout=10)
@@ -267,9 +324,10 @@ def agy_accounts():
             email = (h / ".gemini/.acct-email").read_text().strip() or "-"
         except Exception:
             email = "-"
-        tok = h / ".gemini/antigravity-cli/antigravity-oauth-token"
+        # 토큰은 파일(옛 방식) 또는 키체인 — 키체인 토큰은 _sync_token 이 남긴 사본으로 본다.
         # main 은 토큰이 macOS 키체인에 있어 파일로 판정 불가 → None(미상)
-        logged = None if a == "main" else (tok.exists() and tok.stat().st_size > 0)
+        toks = (h / ".gemini/antigravity-cli/antigravity-oauth-token", h / ".keychain-token")
+        logged = None if a == "main" else any(t.exists() and t.stat().st_size > 0 for t in toks)
         out.append({"alias": a, "email": email, "logged_in": logged,
                     "current": a == cur})
     return out
@@ -293,16 +351,93 @@ def offline():
     return not online()
 
 
+# ---------- Gemini 모델 자동 선택 ----------
+_MODEL_RE = re.compile(r"^gemini-(\d+(?:[.-]\d+)*)-([a-z][a-z0-9-]*?)-(" + "|".join(EFFORTS) + r")$")
+_models = {}            # alias → {"t": 목록 받은 시각, "try": 마지막 시도, "ids": [...]}
+_models_lock = threading.Lock()
+_chosen = {}
+MODELS_FILE = ROOT / ".agywork" / "models.json"
+
+
+def _fetch_models(alias):
+    """`agy models` → 모델 id 목록. 실패하면 None."""
+    binary = shutil.which("agy") or str(pathlib.Path.home() / ".local/bin/agy")
+    try:
+        r = subprocess.run([binary, "models"], capture_output=True, text=True,
+                           env=_acct_env(alias), timeout=30)
+    except Exception:
+        return None
+    ids = [l.split("\t", 1)[0].strip() for l in (r.stdout or "").splitlines() if "\t" in l]
+    return ids if r.returncode == 0 and ids else None
+
+
+def _light_rank(fam):
+    """계열 이름(flash-lite 처럼 여러 토큰일 수 있다)이 가벼운 계열이면 AGY_LIGHT 순위, 아니면 None."""
+    r = [AGY_LIGHT.index(t) for t in fam.split("-") if t in AGY_LIGHT]
+    return min(r) if r else None
+
+
+def _pick_model(ids, effort):
+    """가벼운 계열 중 버전이 가장 높은 것(같은 버전이면 AGY_LIGHT 앞쪽). 가벼운 계열이 하나도 없으면
+    무거운 계열을 뺀 Gemini 중 최신. 노력 단계는 effort, 없으면 가장 가까운 것(같은 거리면 한 단계 위)."""
+    fams = {}   # (버전, 계열) → {노력: id}
+    for i in ids:
+        m = _MODEL_RE.match(i)
+        if m:
+            ver = tuple(int(x) for x in re.split(r"[.-]", m.group(1)))
+            fams.setdefault((ver, m.group(2)), {})[m.group(3)] = i
+    if not fams:
+        return None
+    pool = [k for k in fams if _light_rank(k[1]) is not None] \
+        or [k for k in fams if not set(k[1].split("-")) & set(AGY_HEAVY_FAMILIES)] or list(fams)
+    key = max(pool, key=lambda k: (k[0], -(_light_rank(k[1]) or 0)))
+    have, want = fams[key], EFFORTS.index(effort)
+    return have[min(have, key=lambda e: (abs(EFFORTS.index(e) - want), EFFORTS.index(e) < want))]
+
+
+def agy_model(tier, alias=None, refresh=False):
+    """용도(AGY_TIERS 의 live·heavy) → 지금 쓸 수 있는 모델 id. 목록은 AGY_MODELS_TTL 동안 캐시하고
+    refresh=True(모델 오류 의심)면 새로 받는다. 받기 시도는 5분에 한 번까지(오프라인일 때 반복 방지)."""
+    alias = alias or load_cfg().get("agy_account", "main")
+    effort = AGY_TIERS[tier]
+    with _models_lock:
+        if not _models:
+            try:
+                _models.update(json.loads(MODELS_FILE.read_text()))
+            except Exception:
+                pass
+        c = _models.setdefault(alias, {})
+        now = time.time()
+        if (refresh or now - c.get("t", 0) > AGY_MODELS_TTL) and now - c.get("try", 0) > 300:
+            c["try"] = now
+            ids = _fetch_models(alias)
+            if ids:
+                c["t"], c["ids"] = now, ids
+            try:
+                MODELS_FILE.parent.mkdir(exist_ok=True)
+                tmp = MODELS_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps(_models))
+                os.replace(tmp, MODELS_FILE)
+            except Exception:
+                pass
+        m = _pick_model(c.get("ids") or [], effort) or AGY_FALLBACK.format(effort)
+        if _chosen.get((alias, tier)) != m:
+            _chosen[(alias, tier)] = m
+            print(f"[Gemini 모델] {alias}·{tier}: {m}", flush=True)   # .app.log 에 남긴다
+        return m
+
+
 class Agy:
     """agy 사이드카. agent=None 이면 기본 에이전트(요약·자료 변환처럼 자유 형식 답이 필요할 때).
-    add_dir 를 주면 그 폴더의 파일을 Gemini 가 view_file 로 직접 읽는다(PDF·이미지)."""
+    add_dir 를 주면 그 폴더의 파일을 Gemini 가 view_file 로 직접 읽는다(PDF·이미지).
+    tier 는 AGY_TIERS 의 용도 — 실제 모델은 띄울 때마다 agy_model 로 고른다."""
 
-    def __init__(self, workdir, model=AGY_MODEL, agent="scribe", add_dir=None, print_timeout="5m"):
+    def __init__(self, workdir, tier="live", agent="scribe", add_dir=None, print_timeout="5m"):
         self.bin = shutil.which("agy") or str(pathlib.Path.home() / ".local/bin/agy")
         self.workdir = workdir
-        self.model, self.agent, self.add_dir, self.print_timeout = model, agent, add_dir, print_timeout
+        self.tier, self.agent, self.add_dir, self.print_timeout = tier, agent, add_dir, print_timeout
         self.proc, self.q, self.turns = None, None, 0
-        self.account = None
+        self.account = self.model = None
 
     def available(self):
         return pathlib.Path(self.bin).exists()
@@ -320,8 +455,18 @@ class Agy:
     def start(self):
         if self.agent:
             ensure_agent()
-        self.q = queue.Queue(); self.turns = 0
         self.account = load_cfg().get("agy_account", "main")
+        self.model = agy_model(self.tier, self.account)
+        if self._spawn():
+            return True
+        m = agy_model(self.tier, self.account, refresh=True)   # 모델이 바뀌어 막혔을 수 있다
+        if m != self.model:
+            self.model = m
+            return self._spawn()
+        return False
+
+    def _spawn(self):
+        self.q = queue.Queue(); self.turns = 0
         args = [self.bin, "--print=", "--model", self.model,
                 "--input-format", "stream-json", "--output-format", "stream-json",
                 "--print-timeout", self.print_timeout]
@@ -449,21 +594,31 @@ def digest_context(sess, text=""):
                    "pages, skim all of them): " + ", ".join(files) + "\n")
     if text:
         prompt += "\nUser note:\n" + text[:4000] + "\n"
-    args = [binary, "-p", prompt, "--model", AGY_MODEL, "--print-timeout", "4m"]
-    if files:
-        args += ["--add-dir", str(work), "--dangerously-skip-permissions"]
     cwd = ROOT / ".agywork"
     cwd.mkdir(exist_ok=True)
     alias = load_cfg().get("agy_account", "main")
-    try:
-        r = subprocess.run(args, capture_output=True, text=True, cwd=str(cwd),
-                           env=_acct_env(alias), timeout=250)
-    except subprocess.TimeoutExpired:
-        return None, "Gemini 응답 시간 초과"
+    model = agy_model("live", alias)
+    for _ in range(2):
+        args = [binary, "-p", prompt, "--model", model, "--print-timeout", "4m"]
+        if files:
+            args += ["--add-dir", str(work), "--dangerously-skip-permissions"]
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, cwd=str(cwd),
+                               env=_acct_env(alias), timeout=250)
+        except subprocess.TimeoutExpired:
+            return None, "Gemini 응답 시간 초과"
+        if r.returncode != 0 and "invalid model" in (r.stderr or ""):
+            m = agy_model("live", alias, refresh=True)   # 모델이 바뀌었다 → 목록 새로 받아 한 번 더
+            if m != model:
+                model = m
+                continue
+        break
     out = re.sub(r"^```.*?\n|\n```$", "", (r.stdout or "").strip(), flags=re.S).strip()
     if r.returncode != 0 or not out:
-        err = (r.stderr or "").strip().splitlines()
-        return None, ("Gemini 실패: " + err[-1][:120]) if err else "Gemini 실패(agy 로그인 확인)"
+        # 마지막 줄이 아니라 error: 줄을 보여 준다(모델 오류는 뒤에 모델 목록이 붙는다)
+        err = [l.strip() for l in (r.stderr or "").splitlines() if l.strip()]
+        line = next((l for l in err if l.lower().startswith("error")), err[-1] if err else "")
+        return None, ("Gemini 실패: " + line[:120]) if line else "Gemini 실패(agy 로그인 확인)"
     return out[:CTX_MAX], ""
 
 
@@ -536,7 +691,7 @@ def convert_one(sess, name):
     if src.suffix.lower() in (".txt", ".md"):
         text = src.read_text(errors="replace")
     else:
-        agy = Agy(str(ROOT / ".agywork"), model=AGY_MODEL_HEAVY, agent=None,
+        agy = Agy(str(ROOT / ".agywork"), tier="heavy", agent=None,
                   add_dir=sess / "ctx", print_timeout="12m")
         if agy.available():
             out = _strip_fence(agy.turn(CONVERT_PROMPT.format(name=name), timeout=720))
@@ -1878,7 +2033,7 @@ class Engine:
         want_ko = self.cfg.get("translate") != "off"
         head = POLISH_HEAD + (POLISH_KO if want_ko else POLISH_EN)
         pre = polish_preamble(ctx, ctx_text_all(sess, 24000), subject_terms_text(meta, sid, 1500))
-        agy = Agy(str(ROOT / ".agywork"), model=AGY_MODEL_HEAVY, print_timeout="8m")
+        agy = Agy(str(ROOT / ".agywork"), tier="heavy", print_timeout="8m")
         (ROOT / ".agywork").mkdir(exist_ok=True)
         STEP, n = 25, len(lines)
         # 끊긴 다듬기는 끝난 청크 다음부터. 그사이 라인 수가 바뀌었으면(이어 녹음·병합·삭제) 처음부터
@@ -1992,7 +2147,7 @@ class Engine:
         prompt += "\n=== 강의 전사 ===\n" + "\n".join(f"[{l['i']}] {l['text']}" for l in lines)
         label = "요약 만드는 중… (몇 분 걸려요)"
         note(label)
-        agy = Agy(str(ROOT / ".agywork"), model=AGY_MODEL_HEAVY, agent=None, print_timeout="12m")
+        agy = Agy(str(ROOT / ".agywork"), tier="heavy", agent=None, print_timeout="12m")
         try:
             out = self._ask(agy, prompt, lambda o: "## " in _strip_fence(o), note, label,
                             timeout=720, tries=2)
@@ -2050,7 +2205,7 @@ class Engine:
             prompt += "\n" + "\n\n".join(parts)
             label = f"정리본 만드는 중… (강의 {len(parts)}개)"
             note(label)
-            agy = Agy(str(ROOT / ".agywork"), model=AGY_MODEL_HEAVY, agent=None, print_timeout="12m")
+            agy = Agy(str(ROOT / ".agywork"), tier="heavy", agent=None, print_timeout="12m")
             try:
                 out = self._ask(agy, prompt, lambda o: "## " in _strip_fence(o), note, label,
                                 timeout=720, tries=2)
